@@ -170,7 +170,7 @@ def r05(df, rule):
 def r06(df, rule):
     out = []
     booked = _find_col(df, [
-        "Booked Date",
+        "Booking submission Date",
         "Booking Date",
         "Order Booking Date",
         "SBK Booked Date",
@@ -178,17 +178,17 @@ def r06(df, rule):
     ])
     crd = _find_col(df, ["CRD", "Cargo Ready Date"])
     if not booked or not crd:
-        missing = [c for c in ["Booked Date", "Cargo Ready Date (CRD)"] if (c == "Booked Date" and not booked) or (c == "Cargo Ready Date (CRD)" and not crd)]
-        out.append(_warn_missing(rule, missing, "Booked Date vs CRD check skipped due to missing column(s)."))
+        missing = [c for c in ["Booking submission Date", "Cargo Ready Date (CRD)"] if (c == "Booking submission Date" and not booked) or (c == "Cargo Ready Date (CRD)" and not crd)]
+        out.append(_warn_missing(rule, missing, "Booking submission Date vs CRD check skipped due to missing column(s)."))
         return out
     for i, row in df.iterrows():
         b, c = _to_date(row.get(booked)), _to_date(row.get(crd))
         if b and c:
-            deadline = c - pd.Timedelta(days=7)
-            if b > deadline:
-                diff = (c - b).days
+            #deadline = c + pd.Timedelta(days=7)
+            diff = (c - b).days
+            if diff < 7:
                 out.append(_viol(i, rule,
-                    f"Booked Date {b.date()} — only {diff} day(s) before CRD {c.date()} (min 7 required).",
+                    f"Booking submission Date {b.date()} — {diff} day(s) before CRD {c.date()} (min 7 allowed).",
                     [booked, crd], {booked: row[booked], crd: row[crd]}))
     return out
 

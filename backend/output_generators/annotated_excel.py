@@ -4,7 +4,8 @@ Produces a colour-coded workbook with professional, readable formatting:
     - Original workbook preserved (all sheets/formatting)
     - Violated cells highlighted with muted, print-safe severity colours
     - Cell comments contain structured, human-readable error details
-    - "Errors Observed" column appended to the right of data
+    - One dedicated column per rule appended to the right of data
+      (header = rule name; cell = violation message for that row, blank if clean)
     - DQ Summary sheet with clean tabular layout
     - Violations Log sheet sorted by severity
 """
@@ -29,15 +30,13 @@ from loguru import logger
 # Design tokens — muted, professional palette readable on screen and in print
 # ---------------------------------------------------------------------------
 
-# Severity fill colours (ARGB): desaturated backgrounds, not pure primaries
 FILL = {
-    "critical": PatternFill("solid", fgColor="FFF2CECE"),   # pale rose
-    "high":     PatternFill("solid", fgColor="FFFDE8D0"),   # pale amber
-    "medium":   PatternFill("solid", fgColor="FFFFF9D6"),   # pale yellow
-    "low":      PatternFill("solid", fgColor="FFD6EAF8"),   # pale blue
+    "critical": PatternFill("solid", fgColor="FFF2CECE"),
+    "high":     PatternFill("solid", fgColor="FFFDE8D0"),
+    "medium":   PatternFill("solid", fgColor="FFFFF9D6"),
+    "low":      PatternFill("solid", fgColor="FFD6EAF8"),
 }
 
-# Corresponding dark text colours for badges/status cells
 SEV_FONT_COLOR = {
     "critical": "FFC0392B",
     "high":     "FFD35400",
@@ -45,26 +44,28 @@ SEV_FONT_COLOR = {
     "low":      "FF1A5276",
 }
 
-# Structural chrome
-_CHROME_BG      = "FF1F2D3D"   # near-black navy — header rows
-_CHROME_FG      = "FFFFFFFF"   # white text on chrome
-_ALT_ROW_BG     = "FFF7F9FC"   # very light grey for zebra striping
-_ERROR_COL_BG   = "FFEAF0FB"   # soft blue-grey for "Errors Observed" header
-_SECTION_BG     = "FFE8EEF4"   # section divider rows on Summary sheet
+_CHROME_BG      = "FF1F2D3D"
+_CHROME_FG      = "FFFFFFFF"
+_ALT_ROW_BG     = "FFF7F9FC"
+_ERROR_COL_BG   = "FFEAF0FB"
+_SECTION_BG     = "FFE8EEF4"
 
 _CHROME_FILL    = PatternFill("solid", fgColor=_CHROME_BG)
 _ALT_FILL       = PatternFill("solid", fgColor=_ALT_ROW_BG)
 _ERROR_HDR_FILL = PatternFill("solid", fgColor=_ERROR_COL_BG)
 _SECTION_FILL   = PatternFill("solid", fgColor=_SECTION_BG)
+_NO_FILL        = PatternFill(fill_type=None)
 
-# Thin border used throughout
-_THIN = Side(style="thin", color="FFD0D7DE")
-_BORDER = Border(left=_THIN, right=_THIN, top=_THIN, bottom=_THIN)
+_THIN       = Side(style="thin", color="FFD0D7DE")
+_BORDER     = Border(left=_THIN, right=_THIN, top=_THIN, bottom=_THIN)
 _BOTTOM_ONLY = Border(bottom=Side(style="thin", color="FF8A9BAD"))
 
-# Fonts
 def _hdr_font(size=10):
     return Font(name="Calibri", color=_CHROME_FG, bold=True, size=size)
+
+def _err_hdr_font(size=9):
+    """Compact bold font for the rule-name column headers."""
+    return Font(name="Calibri", bold=True, size=size, color="FF1A3A5C")
 
 def _body_font(bold=False, color="FF1A1A1A", size=10):
     return Font(name="Calibri", bold=bold, color=color, size=size)
@@ -72,7 +73,6 @@ def _body_font(bold=False, color="FF1A1A1A", size=10):
 def _mono_font(size=9):
     return Font(name="Courier New", size=size, color="FF2C3E50")
 
-# Alignment helpers
 _CENTER  = Alignment(horizontal="center", vertical="center", wrap_text=False)
 _LEFT    = Alignment(horizontal="left",   vertical="top",    wrap_text=True)
 _LEFT_NW = Alignment(horizontal="left",   vertical="center", wrap_text=False)
@@ -106,7 +106,6 @@ class AnnotatedExcelGenerator:
         ws_log = wb.create_sheet("Violations Log")
         self._write_violations_log(ws_log, violations)
 
-        # Move generated sheets to end; keep originals first
         for sheet_name in ("DQ Summary", "Violations Log"):
             wb.move_sheet(sheet_name, offset=len(wb.sheetnames))
 
@@ -146,10 +145,10 @@ class AnnotatedExcelGenerator:
     def _write_df_to_sheet(self, ws, df: pd.DataFrame):
         for ci, col in enumerate(df.columns, 1):
             c = ws.cell(row=1, column=ci, value=col)
-            c.fill   = _CHROME_FILL
-            c.font   = _hdr_font()
+            c.fill      = _CHROME_FILL
+            c.font      = _hdr_font()
             c.alignment = _CENTER
-            c.border = _BORDER
+            c.border    = _BORDER
             ws.column_dimensions[get_column_letter(ci)].width = max(14, len(str(col)) + 4)
         ws.row_dimensions[1].height = 18
 
@@ -165,7 +164,18 @@ class AnnotatedExcelGenerator:
     # ── Data sheet annotation ───────────────────────────────────────────────
 
     def _annotate_existing_sheet(self, ws, violations: List[Dict]):
-        # Map header names -> column index from row 1
+        """
+        Highlights violated cells and appends one column per unique rule name.
+
+        Column layout after the original data columns:
+            | Rule A name | Rule B name | Rule C name | ...
+        Each row cell under a rule column contains:
+            - The violation message if that row violated that rule
+            - Blank (empty) if the row is clean for that rule
+        The cell is also filled with the severity colour so violations
+        are immediately visible when scanning across columns.
+        """
+        # ── 1. Build header → column index map from row 1 ─────────────────
         header_to_col: Dict[str, int] = {}
         max_data_col = 0
         for ci in range(1, ws.max_column + 1):
@@ -174,27 +184,50 @@ class AnnotatedExcelGenerator:
                 header_to_col[str(raw).strip()] = ci
                 max_data_col = max(max_data_col, ci)
 
-        # Build index: row_index (0-based DataFrame) -> list of violation dicts
-        row_violations: Dict[int, list] = defaultdict(list)
-        for v in violations:
-            row_violations[v["row_index"]].append(v)
-
-        # Build cell-level index: (row_index, col_name) -> list of (sev, rule, msg)
-        cell_violations: Dict[tuple, list] = defaultdict(list)
-        for v in violations:
-            for col in v.get("affected_columns", []):
-                cell_violations[(v["row_index"], str(col).strip())].append(
-                    (v["severity"], v["rule_name"], v["message"])
-                )
-
         sev_rank = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 
-        # ── Highlight individual violated cells ────────────────────────────
+        # ── 2. Build lookup structures ─────────────────────────────────────
+
+        # cell_violations[(row_idx, col_name)] = [(sev, rule_name, message), ...]
+        cell_violations: Dict[tuple, list] = defaultdict(list)
+
+        # rule_row_violations[rule_name][row_idx] = best (lowest rank) violation dict
+        # We keep the worst-severity violation per (rule, row) for the error column.
+        rule_row_violations: Dict[str, Dict[int, Dict]] = defaultdict(dict)
+
+        # Ordered list of unique rule names (insertion order = severity order)
+        seen_rules: Dict[str, None] = {}   # ordered set via dict keys
+
+        for v in sorted(violations,
+                        key=lambda x: sev_rank.get(x.get("severity", "low").lower(), 99)):
+            rule_name = v.get("rule_name", "Unknown Rule")
+            row_idx   = int(v["row_index"])
+
+            seen_rules[rule_name] = None
+
+            # Per-cell highlight index
+            for col in v.get("affected_columns", []):
+                cell_violations[(row_idx, str(col).strip())].append(
+                    (v["severity"], rule_name, v["message"])
+                )
+
+            # Per-rule-per-row: keep highest severity violation (lowest rank)
+            existing = rule_row_violations[rule_name].get(row_idx)
+            if existing is None:
+                rule_row_violations[rule_name][row_idx] = v
+            else:
+                if (sev_rank.get(v.get("severity", "low").lower(), 99) <
+                        sev_rank.get(existing.get("severity", "low").lower(), 99)):
+                    rule_row_violations[rule_name][row_idx] = v
+
+        ordered_rules = list(seen_rules.keys())
+
+        # ── 3. Highlight individual violated cells ─────────────────────────
         for (row_idx, col_name), viols in cell_violations.items():
             ci = header_to_col.get(col_name)
             if ci is None:
                 continue
-            excel_row = int(row_idx) + 2
+            excel_row = row_idx + 2
 
             worst_sev = min(
                 viols,
@@ -205,7 +238,6 @@ class AnnotatedExcelGenerator:
             cell.fill   = FILL.get(worst_sev, FILL["low"])
             cell.border = _BORDER
 
-            # Structured comment — one block per violation on this cell
             lines = []
             for sev, rule, msg in sorted(viols, key=lambda x: sev_rank.get(x[0].lower(), 99)):
                 lines.append(f"[{sev.upper()}]  {rule}")
@@ -217,57 +249,71 @@ class AnnotatedExcelGenerator:
             comment.height = min(60 + 50 * len(viols), 480)
             cell.comment = comment
 
-        # ── "Errors Observed" column ───────────────────────────────────────
-        err_col = max_data_col + 1
-        err_col_letter = get_column_letter(err_col)
+        # ── 4. Append one column per rule ─────────────────────────────────
+        #
+        # Column index for the first error column
+        first_err_col = max_data_col + 1
 
-        # Header
-        hdr = ws.cell(row=1, column=err_col, value="Errors Observed")
-        hdr.fill      = _ERROR_HDR_FILL
-        hdr.font      = Font(name="Calibri", bold=True, size=10, color="FF1A3A5C")
-        hdr.alignment = _CENTER
-        hdr.border    = _BORDER
-        ws.column_dimensions[err_col_letter].width = 60
+        for rule_offset, rule_name in enumerate(ordered_rules):
+            col_idx    = first_err_col + rule_offset
+            col_letter = get_column_letter(col_idx)
 
-        # Populate one cell per data row
-        for row_idx, viols in row_violations.items():
-            excel_row = int(row_idx) + 2
+            # ── Header cell ────────────────────────────────────────────────
+            hdr = ws.cell(row=1, column=col_idx, value=rule_name)
+            hdr.fill      = _ERROR_HDR_FILL
+            hdr.font      = _err_hdr_font()
+            hdr.alignment = Alignment(
+                horizontal="center", vertical="center",
+                wrap_text=True
+            )
+            hdr.border    = _BORDER
 
-            # Sort violations by severity then rule name for consistent ordering
-            sorted_viols = sorted(
-                viols,
-                key=lambda v: (sev_rank.get(v.get("severity", "low").lower(), 99), v.get("rule_name", ""))
+            # Width: enough to read the rule name, capped so sheet stays usable
+            rule_display_width = min(max(18, len(rule_name) // 2 + 6), 38)
+            ws.column_dimensions[col_letter].width = rule_display_width
+            ws.row_dimensions[1].height = max(
+                ws.row_dimensions[1].height or 18,
+                28   # taller header row to accommodate wrapped rule names
             )
 
-            # Build plain-English summary — one line per violation
-            messages = []
-            for v in sorted_viols:
-                sev   = v.get("severity", "").capitalize()
-                rule  = v.get("rule_name", "")
-                msg   = v.get("message", "").rstrip(".")
-                cols  = ", ".join(v.get("affected_columns", []))
-                if cols:
-                    messages.append(f"{rule} ({cols}): {msg}.")
+            # ── Data cells ─────────────────────────────────────────────────
+            row_viols = rule_row_violations[rule_name]   # row_idx -> violation
+
+            # Determine the last data row from the sheet
+            for row_idx, v in row_viols.items():
+                excel_row = row_idx + 2
+                sev       = v.get("severity", "low").lower()
+                message   = v.get("message", "").strip()
+                affected  = ", ".join(v.get("affected_columns", []))
+
+                # Format: "message  [affected: col1, col2]"
+                if affected:
+                    cell_text = f"{message}  [cols: {affected}]"
                 else:
-                    messages.append(f"{rule}: {msg}.")
+                    cell_text = message
 
-            cell_text = "  |  ".join(messages) if len(messages) == 1 else "\n".join(messages)
+                c = ws.cell(row=excel_row, column=col_idx, value=cell_text)
+                c.fill      = FILL.get(sev, FILL["low"])
+                c.font      = Font(
+                    name="Calibri", size=9,
+                    color=SEV_FONT_COLOR.get(sev, "FF1A1A1A")
+                )
+                c.alignment = _LEFT
+                c.border    = _BORDER
 
-            c = ws.cell(row=excel_row, column=err_col, value=cell_text)
-            c.font      = _body_font(size=9, color="FF2C3E50")
-            c.alignment = _LEFT
-            c.border    = _BORDER
+                # Expand row height if this cell has more text than existing height
+                line_count  = max(1, cell_text.count("\n") + 1)
+                needed_h    = max(16, min(line_count * 14, 120))
+                current_h   = ws.row_dimensions[excel_row].height or 16
+                ws.row_dimensions[excel_row].height = max(current_h, needed_h)
 
-            # Light fill to distinguish from clean rows
-            worst_sev_row = min(
-                sorted_viols,
-                key=lambda v: sev_rank.get(v.get("severity", "low").lower(), 99)
-            ).get("severity", "low").lower()
-            c.fill = FILL.get(worst_sev_row, FILL["low"])
+        # ── 5. Freeze panes at column A row 2 so headers stay visible ──────
+        ws.freeze_panes = "A2"
 
-            # Auto-height: roughly 14pt per wrapped line
-            line_count = max(1, cell_text.count("\n") + 1)
-            ws.row_dimensions[excel_row].height = max(16, min(line_count * 14, 120))
+        logger.info(
+            f"Annotated sheet: {len(ordered_rules)} rule column(s) appended "
+            f"({', '.join(ordered_rules[:5])}{'...' if len(ordered_rules) > 5 else ''})"
+        )
 
     # ── DQ Summary sheet ────────────────────────────────────────────────────
 
@@ -278,7 +324,6 @@ class AnnotatedExcelGenerator:
         ws.column_dimensions["B"].width = 22
         ws.column_dimensions["C"].width = 18
 
-        # Title row
         ws.merge_cells("A1:C1")
         t = ws["A1"]
         t.value     = "LogiDQ  —  Data Quality Report"
@@ -288,7 +333,6 @@ class AnnotatedExcelGenerator:
         t.border    = _BOTTOM_ONLY
         ws.row_dimensions[1].height = 28
 
-        # Section: Overview
         self._summary_section_header(ws, row=2, label="Overview")
 
         overview_rows = [
@@ -301,7 +345,6 @@ class AnnotatedExcelGenerator:
         ]
         next_row = self._summary_kv_block(ws, start_row=3, rows=overview_rows)
 
-        # Section: Severity Breakdown
         next_row += 1
         self._summary_section_header(ws, row=next_row, label="Severity Breakdown")
         next_row += 1
@@ -329,14 +372,12 @@ class AnnotatedExcelGenerator:
             ws.row_dimensions[next_row].height = 16
             next_row += 1
 
-        # Section: Top Issues
         top_issues = summary.get("top_issues", [])
         if top_issues:
             next_row += 1
             self._summary_section_header(ws, row=next_row, label="Top Issues by Frequency")
             next_row += 1
 
-            # Sub-header
             for ci, label in enumerate(("Rule", "Occurrences"), 1):
                 c = ws.cell(row=next_row, column=ci, value=label)
                 c.fill      = PatternFill("solid", fgColor="FF2C3E50")
@@ -360,7 +401,6 @@ class AnnotatedExcelGenerator:
                 ws.row_dimensions[next_row].height = 16
                 next_row += 1
 
-        # Section: AI Narrative
         next_row += 1
         self._summary_section_header(ws, row=next_row, label="Analysis Summary")
         next_row += 1
@@ -413,7 +453,6 @@ class AnnotatedExcelGenerator:
             ("Affected Columns", 30),
             ("Actual Values",    42),
         ]
-        headers = [s[0] for s in col_specs]
 
         for ci, (header, width) in enumerate(col_specs, 1):
             c = ws.cell(row=1, column=ci, value=header)
@@ -434,8 +473,8 @@ class AnnotatedExcelGenerator:
         )
 
         for ri, v in enumerate(sorted_v, 2):
-            sev = v.get("severity", "low").lower()
-            fill      = FILL.get(sev, FILL["low"])
+            sev        = v.get("severity", "low").lower()
+            fill       = FILL.get(sev, FILL["low"])
             font_color = SEV_FONT_COLOR.get(sev, "FF1A1A1A")
 
             row_idx = v.get("row_index", "")
@@ -463,24 +502,19 @@ class AnnotatedExcelGenerator:
                 c.border = _BORDER
 
                 if ci == 2:
-                    # Severity badge cell — coloured background + matching bold text
                     c.fill      = fill
                     c.font      = Font(name="Calibri", bold=True, size=9, color=font_color)
                     c.alignment = _CENTER
                 elif ci in (4, 6):
-                    # Wrap long text columns
                     c.font      = _body_font(size=9)
                     c.alignment = _LEFT
-                    c.fill      = _ALT_FILL if ri % 2 == 0 else PatternFill()
+                    c.fill      = _ALT_FILL if ri % 2 == 0 else _NO_FILL
                 else:
                     c.font      = _body_font(size=9)
                     c.alignment = _LEFT_NW
-                    c.fill      = _ALT_FILL if ri % 2 == 0 else PatternFill()
+                    c.fill      = _ALT_FILL if ri % 2 == 0 else _NO_FILL
 
             ws.row_dimensions[ri].height = 16
 
-        # Freeze header row
         ws.freeze_panes = "A2"
-
-        # Auto-filter on header row
         ws.auto_filter.ref = f"A1:{get_column_letter(len(col_specs))}1"

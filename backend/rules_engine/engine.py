@@ -41,26 +41,68 @@ class RuleEngine:
 
         logger.info(f"Rule engine: {len(df)} rows | context: {column_context[:120]}...")
 
-        rules = await self._chroma.semantic_search(column_context, n=50)
-        logger.info(f"Rules retrieved: {len(rules)}")
+        semantic_rules = await self._chroma.semantic_search(column_context, n=50)
+        all_rules = await self._chroma.list_rules()
+
+        # De-duplicate semantic hits by id while preserving best-ranked hit first.
+        deduped_semantic_rules: List[Dict[str, Any]] = []
+        seen_ids = set()
+        for rule in semantic_rules:
+            rid = str(rule.get("id", "")).strip()
+            if not rid or rid in seen_ids:
+                continue
+            seen_ids.add(rid)
+            # Normalize keywords shape early for both deterministic and AI paths.
+            rule["keywords"] = _normalize_keywords(rule.get("keywords", []))
+            deduped_semantic_rules.append(rule)
+
+        # Normalize all rules too so deterministic fallback can run reliably.
+        for rule in all_rules:
+            rule["keywords"] = _normalize_keywords(rule.get("keywords", []))
+
+        logger.info(f"Rules retrieved (deduped): {len(deduped_semantic_rules)}")
 
         deterministic_rules = []
-        dynamic_rules       = []
+        dynamic_rules = []
 
-        for rule in rules:
-            if not rule.get("is_active", True):
-                continue
+        # Collect deterministic validators from all active rules,
+        # and AI-assisted rules from semantic hits + active rules without validators.
+        det_by_key: Dict[str, Tuple[Dict[str, Any], Any]] = {}
+        dynamic_ids: set = set()
+
+        # Pass 1: semantic hits (already filtered to active by semantic_search).
+        for rule in deduped_semantic_rules:
             fn_key = _resolve_fn_key(rule.get("id", ""), rule.get("name", ""))
-            fn     = VALIDATOR_MAP.get(fn_key)
-            if fn:
-                deterministic_rules.append((rule, fn))
-            else:
+            fn = VALIDATOR_MAP.get(fn_key)
+            if fn and fn_key not in det_by_key:
+                det_by_key[fn_key] = (rule, fn)
+            elif not fn:
+                rid = rule.get("id", "")
+                if rid not in dynamic_ids:
+                    dynamic_rules.append(rule)
+                    dynamic_ids.add(rid)
+
+        # Pass 2: backfill from all active rules.
+        for rule in all_rules:
+            if not _is_rule_active(rule.get("is_active", True)):
+                continue
+            rid = rule.get("id", "")
+            fn_key = _resolve_fn_key(rid, rule.get("name", ""))
+            fn = VALIDATOR_MAP.get(fn_key)
+            if fn and fn_key not in det_by_key:
+                det_by_key[fn_key] = (rule, fn)
+            elif not fn and rid not in dynamic_ids:
                 dynamic_rules.append(rule)
+                dynamic_ids.add(rid)
+
+        deterministic_rules = list(det_by_key.values())
 
         logger.info(
             f"Deterministic: {len(deterministic_rules)} rules | "
             f"AI-assisted: {len(dynamic_rules)} rules"
         )
+
+        rules_applied = len(deterministic_rules) + len(dynamic_rules)
 
         all_violations: List[Dict] = []
         rules_triggered: List[str] = []
@@ -109,7 +151,7 @@ class RuleEngine:
 
         return {
             "violations":      all_violations,
-            "rules_applied":   len(rules),
+            "rules_applied":   rules_applied,
             "rules_triggered": list(set(rules_triggered)),
             "total_rows":      len(df),
         }
@@ -126,15 +168,16 @@ async def _validate_one_rule_ai(
     Makes exactly ONE AI call — no retries, no batching loops.
     Returns (violations, was_triggered).
     """
-    keywords     = rule.get("keywords") or []
+    keywords = _normalize_keywords(rule.get("keywords") or [])
     matched_cols = _resolve_columns(df, keywords)
 
     if not matched_cols:
         logger.debug(f"  [AI] {rule['name']}: no matching columns for {keywords[:4]} — skip")
         return [], False
 
-    # Only rows where at least one relevant column is populated
-    candidate_df = df[df[matched_cols].notna().any(axis=1)][matched_cols].copy()
+    # Only rows where at least one relevant column is populated by business-empty logic.
+    candidate_mask = df[matched_cols].apply(lambda row: any(not _empty(v) for v in row), axis=1)
+    candidate_df = df[candidate_mask][matched_cols].copy()
 
     if candidate_df.empty:
         logger.debug(f"  [AI] {rule['name']}: all candidate rows empty — skip")
@@ -249,15 +292,23 @@ def _parse_ai_response(raw: str, rule: Dict) -> List[Dict]:
         if str(v.get("verdict", "pass")).strip().lower() != "fail":
             continue
 
-        row_index = v.get("row_index")
-        reason    = str(v.get("reason", "")).strip()
-        affected  = v.get("affected_columns") or []
+        row_index = v.get("row_index", v.get("_row_index"))
+        reason = str(v.get("reason", "")).strip()
+        affected = v.get("affected_columns") or []
 
         if row_index is None or not reason:
             continue
 
+        try:
+            row_idx = int(row_index)
+        except Exception:
+            continue
+
+        if row_idx < 0:
+            continue
+
         violations.append({
-            "row_index":        int(row_index),
+            "row_index":        row_idx,
             "rule_id":          rule.get("id", ""),
             "rule_name":        rule.get("name", ""),
             "severity":         rule.get("severity", "medium"),
@@ -325,12 +376,40 @@ def _resolve_fn_key(rule_id: str, rule_name: str) -> str:
     return ""
 
 
+def _normalize_keywords(keywords: Any) -> List[str]:
+    if isinstance(keywords, list):
+        return [str(k).strip() for k in keywords if str(k).strip()]
+    if keywords is None:
+        return []
+    raw = str(keywords).strip()
+    if not raw:
+        return []
+    # Handle stringified list formats robustly.
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    parts = [p.strip().strip("\"").strip("'") for p in raw.split(",")]
+    return [p for p in parts if p]
+
+
+def _is_rule_active(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return True
+    text = str(value).strip().lower()
+    if text in {"", "none", "null"}:
+        return True
+    if text in {"false", "0", "no", "off", "inactive"}:
+        return False
+    return True
+
+
 def _resolve_columns(df: pd.DataFrame, keywords: List[str]) -> List[str]:
     """Three-tier column matching: exact → substring → token overlap."""
     if not keywords:
         return []
     col_index = {c.lower().strip(): c for c in df.columns}
-    matched   = []
+    matched = []
     for kw in keywords:
         kl = kw.lower().strip()
         if kl in col_index:
@@ -379,7 +458,8 @@ def _stratified_sample(df: pd.DataFrame, n: int) -> pd.DataFrame:
 def _serialise_rows(df: pd.DataFrame, columns: List[str]) -> List[Dict]:
     rows = []
     for idx, row in df.iterrows():
-        entry: Dict[str, Any] = {"_row_index": int(idx)}
+        # Use row_index key expected by prompt + parser.
+        entry: Dict[str, Any] = {"row_index": int(idx)}
         for col in columns:
             val = row.get(col)
             entry[col] = None if (val is None or (isinstance(val, float) and pd.isna(val))) else str(val)

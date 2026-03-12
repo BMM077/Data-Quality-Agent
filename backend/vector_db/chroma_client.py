@@ -119,12 +119,13 @@ class ChromaClient:
         col.delete(ids=[rule_id])
 
     async def semantic_search(self, query: str, n: int = 27) -> List[Dict]:
-        """Return all active rules ranked by semantic similarity to query."""
+        """Return active rules ranked by semantic similarity to query."""
         all_rules = await self.list_rules()
-        active = [r for r in all_rules if str(r.get("is_active", "true")).lower() == "true"]
+        active_ids = {r["id"] for r in all_rules
+                      if str(r.get("is_active", "true")).lower() == "true"}
 
         if self._fallback:
-            # Keyword scoring as fallback
+            active = [r for r in all_rules if r["id"] in active_ids]
             ql = query.lower()
             def _score(r):
                 return sum(1 for kw in r.get("keywords", []) if kw.lower() in ql)
@@ -132,22 +133,28 @@ class ChromaClient:
 
         col = await self._col_lazy()
         if col.count() == 0:
-            return active
+            return [r for r in all_rules if r["id"] in active_ids]
 
-        n_query = min(n, len(active))
-        if n_query == 0:
+        # Over-fetch to compensate for inactive rules filtered out below.
+        total_count = col.count()
+        n_fetch = min(total_count, max(n * 2, total_count))
+        if n_fetch == 0:
             return []
         res = col.query(
             query_texts=[query],
-            n_results=n_query,
+            n_results=n_fetch,
             include=["metadatas", "distances"],
         )
         out = []
         for i, rid in enumerate(res["ids"][0]):
+            if rid not in active_ids:
+                continue
             m = res["metadatas"][0][i]
             m["id"] = rid
             m["_score"] = round(1 - res["distances"][0][i], 4)
             out.append(self._deserialize(m))
+            if len(out) >= n:
+                break
         return out
 
     # ── Helpers ───────────────────────────────────────────────────────

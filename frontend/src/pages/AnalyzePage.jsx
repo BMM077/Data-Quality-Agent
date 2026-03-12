@@ -772,7 +772,7 @@ export default function AnalyzePage() {
               }}
             >
               <FileSpreadsheet size={13} />
-              Upload Excel
+              Upload Data
             </button>
 
             {/* Send button */}

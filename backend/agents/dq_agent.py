@@ -48,7 +48,7 @@ class DQAgent:
         _p(20, "Initializing rule engine...")
         await self._engine.initialize()
 
-        _p(35, "Running 27 data quality validators...")
+        _p(35, "Running data quality validators...")
         engine_result = await self._engine.run(df)
         violations = engine_result["violations"]
         logger.info(f"Agent [{job_id}]: {len(violations)} violations found")
